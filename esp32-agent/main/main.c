@@ -22,6 +22,7 @@
 #include "htsn_display.h"
 #include "htsn_sonar.h"
 #include "htsn_audio.h"
+#include "htsn_mic.h"
 #include "htsn_version.h"
 #include "htsn_ota.h"
 
@@ -423,6 +424,12 @@ static void on_command(const char *topic, const char *payload, void *ud) {
         if (url[0] && htsn_audio_ready()) { htsn_audio_play_url(url); send_ack(true, "audio"); }
         else send_ack(false, "audio_bad");
         return;
+    } else if (strcmp(cmd, "listen") == 0) {
+        int ms = 3000;
+        htsn_json_get_int(payload, "ms", &ms);
+        if (htsn_mic_ready()) { htsn_mic_listen(ms); send_ack(true, "listen"); }
+        else send_ack(false, "no_mic");
+        return;
     } else if (strcmp(cmd, "ping") == 0) {
         /* reply with the device IP so the CNC can show src(PC)->dst(ESP) in the monitor,
          * and blink the LED so the responder is visually identifiable */
@@ -714,6 +721,7 @@ static void event_handler(void *arg, esp_event_base_t base, int32_t id, void *da
                  * the sonar servo pins, but the sonar is esp32-02-only). */
                 htsn_display_set_btn_pins(16, 17, 18, 19);
                 htsn_audio_init();   /* MAX98357A I2S speaker (esp32-01) */
+                htsn_mic_init();     /* INMP441 I2S mic (esp32-01) */
             } else {
                 /* actor board (esp32-02): keep clear of the sonar (16/18). */
                 htsn_display_set_btn_pins(32, 4, 34, 35);
