@@ -1,37 +1,28 @@
 #!/usr/bin/env python3
-"""Robot brain - SPEECH OUTPUT daemon.
+"""Robot brain - SPEECH OUT (TTS) + LISTEN (STT/LLM reply).
 
-Text -> TTS -> WAV -> HTTP-served -> MQTT command that makes esp32-01 play it
-on its MAX98357A speaker.
+* MQTT `robot/say` text -> TTS WAV -> HTTP-served -> `audio` command to esp32-01.
+* HTTP POST `/stt` (WAV from the esp32-01 mic) -> transcribe (faster-whisper) ->
+  local LLM (qwen2.5) reply -> published to `robot/say` -> spoken back.
 
-Run on the RPi/PC on the same LAN as the nodes:
-    pip install paho-mqtt
+Run on the RPi:
+    pip install paho-mqtt requests faster-whisper
     python3 brain.py
-
-Then publish any text to MQTT topic `robot/say` and the robot speaks it, e.g.:
-    mosquitto_pub -h 192.168.0.183 -u wtsn -P '<pass>' -t robot/say -m "Hi, I see a chair"
-
-Environment:
-    MQTT_HOST    default 192.168.0.183
-    MQTT_USER    default wtsn
-    MQTT_PASS    default empty (set it!)
-    DEVICE_ID    default esp32-01        (node that has the speaker)
-    BRAIN_IP     default auto (local IP toward the broker) - the host the ESP fetches the WAV from
-    HTTP_PORT    default 8080
-    SAY_TOPIC    default robot/say
-    PIPER_MODEL  path to a piper *.onnx voice (optional, best quality)
-TTS fallback chain: piper (if PIPER_MODEL + piper present) -> espeak-ng -> espeak.
+Env: MQTT_*, DEVICE_ID, BRAIN_IP, HTTP_PORT, SAY_TOPIC,
+     OLLAMA_URL, LLM_MODEL, WHISPER_MODEL (tiny/base/small)
 """
 import os
+import io
 import json
 import socket
 import shutil
 import tempfile
 import threading
 import subprocess
-import functools
 import http.server
+import wave
 
+import requests
 import paho.mqtt.client as mqtt
 
 MQTT_HOST = os.environ.get("MQTT_HOST", "192.168.0.183")
@@ -41,14 +32,19 @@ DEVICE_ID = os.environ.get("DEVICE_ID", "esp32-01")
 HTTP_PORT = int(os.environ.get("HTTP_PORT", "8080"))
 SAY_TOPIC = os.environ.get("SAY_TOPIC", "robot/say")
 PIPER_MODEL = os.environ.get("PIPER_MODEL", "")
+OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434")
+LLM_MODEL = os.environ.get("LLM_MODEL", "qwen2.5:1.5b")
+WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "tiny")
 
 AUDIO_DIR = tempfile.mkdtemp(prefix="robot_audio_")
 WAV_NAME = "tts.wav"
 WAV_PATH = os.path.join(AUDIO_DIR, WAV_NAME)
 
+CLIENT = None          # shared mqtt client (publish is thread-safe)
+_WHISPER = None
+
 
 def local_ip():
-    """Local IP used to reach the broker (the address the ESP will fetch from)."""
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         s.connect((MQTT_HOST, 1883))
@@ -63,7 +59,6 @@ BRAIN_IP = os.environ.get("BRAIN_IP") or local_ip()
 
 
 def tts(text, out_path):
-    """Render `text` to a 16-bit PCM WAV at out_path. Returns True on success."""
     if PIPER_MODEL and shutil.which("piper"):
         try:
             subprocess.run(["piper", "--model", PIPER_MODEL, "--output_file", out_path],
@@ -83,6 +78,44 @@ def tts(text, out_path):
     return False
 
 
+def stt(wav_bytes):
+    global _WHISPER
+    try:
+        from faster_whisper import WhisperModel
+    except Exception:
+        print("[brain] faster-whisper not installed (pip install faster-whisper)")
+        return ""
+    if _WHISPER is None:
+        _WHISPER = WhisperModel(WHISPER_MODEL, device="cpu", compute_type="int8")
+    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
+        f.write(wav_bytes)
+        path = f.name
+    try:
+        segments, _ = _WHISPER.transcribe(path, beam_size=1, vad_filter=True)
+        return " ".join(seg.text for seg in segments).strip()
+    except Exception as e:
+        print(f"[brain] stt error: {e}")
+        return ""
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+def llm_reply(heard):
+    try:
+        r = requests.post(f"{OLLAMA_URL}/api/generate", timeout=60, json={
+            "model": LLM_MODEL,
+            "prompt": ("You are a small, friendly home robot. The person just said: "
+                       f"\"{heard}\". Reply in ONE short spoken sentence (max 16 words)."),
+            "stream": False, "options": {"num_predict": 40, "temperature": 0.7}})
+        return r.json().get("response", "").strip()
+    except Exception as e:
+        print(f"[brain] llm error: {e}")
+        return ""
+
+
 def start_http_server():
     class Handler(http.server.SimpleHTTPRequestHandler):
         def __init__(self, *a, **kw):
@@ -90,6 +123,34 @@ def start_http_server():
 
         def log_message(self, *a):
             pass
+
+        def do_POST(self):
+            if self.path.split("?")[0] != "/stt":
+                self.send_error(404)
+                return
+            try:
+                n = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                n = 0
+            body = self.rfile.read(n) if n > 0 else b""
+            try:
+                import array
+                tail = body[44:44 + ((len(body) - 44) & ~1)]
+                a = array.array("h"); a.frombytes(tail)
+                peak = max((abs(x) for x in a), default=0)
+                print(f"[brain] /stt received {len(body)} bytes peak={peak}")
+            except Exception:
+                print(f"[brain] /stt received {len(body)} bytes")
+            heard = stt(body)
+            if heard:
+                print(f"[brain] heard: {heard!r}")
+                reply = llm_reply(heard)
+                if reply and CLIENT:
+                    CLIENT.publish(SAY_TOPIC, reply)
+                    print(f"[brain] reply -> {reply!r}")
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"ok")
 
     httpd = http.server.ThreadingHTTPServer(("", HTTP_PORT), Handler)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
@@ -106,7 +167,7 @@ def on_message(client, userdata, msg):
         return
     print(f"[brain] say: {text!r}")
     if not tts(text, WAV_PATH):
-        print("[brain] no TTS found (install piper/espeak-ng)")
+        print("[brain] no TTS (install espeak-ng or piper)")
         return
     url = f"http://{BRAIN_IP}:{HTTP_PORT}/{WAV_NAME}"
     client.publish(f"tsn/cmd/{DEVICE_ID}/audio", json.dumps({"url": url}))
@@ -114,18 +175,20 @@ def on_message(client, userdata, msg):
 
 
 def main():
+    global CLIENT
     print(f"[brain] HTTP {BRAIN_IP}:{HTTP_PORT} serving {AUDIO_DIR}")
     start_http_server()
 
     try:
         client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
-    except AttributeError:            # paho-mqtt v1
+    except AttributeError:
         client = mqtt.Client()
     if MQTT_USER:
         client.username_pw_set(MQTT_USER, MQTT_PASS)
     client.on_connect = on_connect
     client.on_message = on_message
     client.connect(MQTT_HOST, 1883, 60)
+    CLIENT = client
     client.loop_forever()
 
 
