@@ -19,6 +19,11 @@ const char *htsn_device_kind_str(htsn_device_kind k) {
     case HTSN_DEVICE_KIND_ESP32: return "ESP32";
     case HTSN_DEVICE_KIND_RASPBERRYPI: return "RaspberryPi";
     case HTSN_DEVICE_KIND_STM32: return "STM32";
+    case HTSN_DEVICE_KIND_CAMERA: return "camera";
+    case HTSN_DEVICE_KIND_LINUX: return "linux";
+    case HTSN_DEVICE_KIND_PC: return "pc";
+    case HTSN_DEVICE_KIND_OTHER: return "other";
+    case HTSN_DEVICE_KIND_TSN_ENDPOINT: return "tsn-endpoint";
     default: return "Unknown";
     }
 }
@@ -28,6 +33,13 @@ htsn_device_kind htsn_device_kind_parse(const char *s) {
     if (strcasecmp(s, "ESP32") == 0) return HTSN_DEVICE_KIND_ESP32;
     if (strcasecmp(s, "RaspberryPi") == 0) return HTSN_DEVICE_KIND_RASPBERRYPI;
     if (strcasecmp(s, "STM32") == 0) return HTSN_DEVICE_KIND_STM32;
+    if (strcasecmp(s, "camera") == 0 || strcasecmp(s, "cam") == 0)
+        return HTSN_DEVICE_KIND_CAMERA;
+    if (strcasecmp(s, "linux") == 0) return HTSN_DEVICE_KIND_LINUX;
+    if (strcasecmp(s, "pc") == 0) return HTSN_DEVICE_KIND_PC;
+    if (strcasecmp(s, "other") == 0) return HTSN_DEVICE_KIND_OTHER;
+    if (strcasecmp(s, "tsn-endpoint") == 0 || strcasecmp(s, "tsn") == 0)
+        return HTSN_DEVICE_KIND_TSN_ENDPOINT;
     return HTSN_DEVICE_KIND_UNKNOWN;
 }
 

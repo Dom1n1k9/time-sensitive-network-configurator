@@ -29,6 +29,7 @@ find_package(Threads REQUIRED)
 
 set(HTSN_SOURCES
   src/app/app.c
+  src/app/menu.c
   src/common/log.c
   src/common/str_util.c
   src/mvc/model.c

@@ -26,3 +26,4 @@ rpi-tsn/tsn_opcua_bridge
 rpi-tsn/test_opcua_client
 rpi-tsn/htsn_opcua_cli
 rpi-tsn/htsn_pubsub_test
+htsn_config_export.json

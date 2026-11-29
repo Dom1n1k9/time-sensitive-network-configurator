@@ -30,12 +30,14 @@ cmake --build build -- -j$(nproc)
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -- -j$(nproc)
-./build/htsn-tests     # C tests
-./build/htsn-cli --headless   # C CLI core
-python3 webgui.py      # Python web GUI front-end (from repo root)
+./build/htsn-tests              # C tests
+./build/htsn-cli                # C terminal dashboard (numbered menus)
+./build/htsn-cli --headless     # headless controller (systemd mode)
 ```
 
 The default database path for `htsn-cli` is `htsn.db` (override with `--db <path>`).
+Run without `--headless` to open the terminal dashboard. `--menu`/`--interactive`
+are explicit aliases; `--headless` keeps the service ops loop.
 
 ## Options
 

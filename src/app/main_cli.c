@@ -13,7 +13,7 @@ int main(int argc, char **argv) {
     snprintf(cfg.db_path, sizeof(cfg.db_path), "htsn.db");
     snprintf(cfg.mqtt_host, sizeof(cfg.mqtt_host), "localhost");
     cfg.mqtt_port = 1883;
-    cfg.headless = true;
+    cfg.headless = false;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--db") == 0 && i + 1 < argc) {
@@ -30,6 +30,9 @@ int main(int argc, char **argv) {
             snprintf(cfg.plugin_dir, sizeof(cfg.plugin_dir), "%s", argv[++i]);
         } else if (strcmp(argv[i], "--headless") == 0) {
             cfg.headless = true;
+        } else if (strcmp(argv[i], "--menu") == 0 ||
+                   strcmp(argv[i], "--interactive") == 0 || strcmp(argv[i], "--cli") == 0) {
+            cfg.headless = false;
         }
     }
 

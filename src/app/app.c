@@ -1,5 +1,7 @@
 #include "app/app.h"
 
+#include "app/menu.h"
+
 #include "config_version/config_version_manager.h"
 
 #include "db/db.h"
@@ -142,5 +144,5 @@ htsn_error htsn_app_run(htsn_app *app) {
         htsn_log(HTSN_LOG_INFO, "headless mode: running ops loop (ctrl-c to stop)");
         for (;;) sleep(1);
     }
-    return HTSN_OK;
+    return htsn_menu_run(app);
 }

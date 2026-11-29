@@ -6,6 +6,17 @@ tagged the same way.
 
 ## [Unreleased]
 
+### Added (UI)
+- **C terminal dashboard**: `htsn-cli` now opens a numbered-menu GUI in the
+  terminal instead of requiring Node-RED. It covers devices, deploy/apply,
+  FrameFlows, TrafficClassifications, VLANConfigs, TxOffsetConfigs,
+  PTP/gPTP SyncConfigs, topology/routing, network-config reports, the virtual
+  TSN switch, endpoint actuators, monitoring, firmware/OTA, AI chat, settings,
+  backend/MQTT, cameras and Wireshark. Tables are printed first and the user
+  enters fields/rows interactively; save calls the same SQLite/MQTT/OPC UA
+  actions as the legacy flow. `--headless` keeps the service mode.
+- Run the terminal dashboard through the launcher with `bash run.sh --cli`.
+
 ### Fixed (UI)
 - ESP32-CAM: all real camera rows now collapse into a single unnumbered
   **`esp32-cam`** in the GUI — the firmware may announce under a numbered id

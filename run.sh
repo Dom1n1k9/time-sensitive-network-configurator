@@ -69,7 +69,7 @@ ensure_broker() {
         log "  echo 'listener 1883 0.0.0.0' | sudo tee /etc/mosquitto/conf.d/htsn.conf"
         log "  echo 'allow_anonymous true' | sudo tee -a /etc/mosquitto/conf.d/htsn.conf"
         log "  sudo systemctl restart mosquitto"
-        exit 1
+        return 1
     fi
 
     if pgrep -x mosquitto >/dev/null 2>&1; then
@@ -299,6 +299,26 @@ start_tsn_cnc() {
 
 main() {
     LAN_IP="$(get_lan_ip)"
+    local cli_mode=0
+    for arg in "$@"; do
+        [ "$arg" = "--cli" ] && cli_mode=1
+    done
+    if [ "$cli_mode" = "1" ]; then
+        ensure_mdns
+        ensure_broker || log "broker not configured - starting terminal dashboard without live MQTT"
+        if [ "$HTSN_TSN" = "1" ]; then start_tsn_cnc; fi
+        local cli_bin="$PROJ_DIR/build/htsn-cli"
+        if [ ! -x "$cli_bin" ] || [ "$PROJ_DIR/src/app/menu.c" -nt "$cli_bin" ] || \
+           [ "$PROJ_DIR/src/app/app.c" -nt "$cli_bin" ]; then
+            log "building htsn-cli..."
+            cmake -S "$PROJ_DIR" -B "$PROJ_DIR/build" >/dev/null
+            cmake --build "$PROJ_DIR/build" --target htsn-cli -j"$(nproc)" || exit 1
+        fi
+        log "starting C terminal dashboard (Ctrl-C returns to shell)"
+        exec "$cli_bin" --menu \
+            --db "${HTSN_DB:-$PROJ_DIR/build/htsn.db}" \
+            --mqtt-host "$LAN_IP" --mqtt-port "$MQTT_PORT"
+    fi
     ensure_mdns
     ensure_broker
     ensure_gui

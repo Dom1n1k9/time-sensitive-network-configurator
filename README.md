@@ -13,8 +13,9 @@
 
 A production-oriented configuration and control plane for H-TSN. The **control-plane
 core is written in pure C (C11)** and runs as a headless service on the RPi. The
-**front-end is a Node-RED dashboard** (`htsn-nodered/`) — 231 nodes across 11 tabs
-covering devices, TSN config, monitoring, firmware OTA, camera proxy, AI assistant,
+**front-end is a C terminal dashboard** (`htsn-cli`, numbered menus) that mirrors
+the original Node-RED flow (retained in `htsn-nodered/` as legacy): devices, TSN
+config, PTP/gPTP settings, monitoring, firmware OTA, camera proxy, AI assistant,
 and backend listeners. **Everything runs on the RPi 5** — it is the CNC.
 
 ---
@@ -26,7 +27,7 @@ and backend listeners. **Everything runs on the RPi 5** — it is the CNC.
 3. [The two data planes](#the-two-data-planes)
 4. [Components](#components)
     - [C core](#c-core)
-    - [Node-RED dashboard](#node-red-dashboard)
+    - [Terminal dashboard (htsn-cli)](#terminal-dashboard-htsn-cli)
     - [Wired TSN endpoint + RPi CNC](#wired-tsn-endpoint--rpi-cnc)
     - [Edge AI services](#edge-ai-services)
     - [Firmware agents](#firmware-agents)
@@ -62,15 +63,17 @@ cmake --build build -- -j$(nproc)
 # run the C tests
 ./build/htsn-tests
 
-# the dashboard: http://<rpi-ip>:1880/
-systemctl status htsn-nodered
+# the terminal dashboard (from the repo root)
+./build/htsn-cli --db htsn.db --mqtt-host localhost
+# legacy web dashboard: http://<rpi-ip>:1880/
 ```
 
 The RPi services (all `systemd`, all enabled at boot):
 
 | Service | Port | Purpose |
 |---------|------|---------|
-| `htsn-nodered` | 1880 | Node-RED dashboard (the GUI) |
+| `htsn-cli` (terminal) | — | C terminal dashboard (the GUI) |
+| `htsn-nodered` | 1880 | Legacy Node-RED dashboard |
 | `htsn-cnc` | 4840 | OPC UA server + MQTT bridge |
 | `htsn-poller` | — | Telemetry poller (OPC UA → JSON) |
 | `mosquitto` | 1883 | MQTT broker (wireless plane) |
@@ -88,7 +91,7 @@ The RPi services (all `systemd`, all enabled at boot):
   ┌──────────────────────────── RPi 5 (the CNC) ────────────────────────────────────┐
   │                                                                                  │
   │   ┌──────────────────────────────────────────────────────────────────┐           │
-  │   │           Node-RED dashboard (:1880, 11 tabs, 231 nodes)        │           │
+  │   │           C terminal dashboard (htsn-cli, numbered menus)      │           │
   │   │ Devices | TSN Config | Monitor | Firmware | Cameras | AI        │           │
   │   │ TSN Endpoint | Settings | Backend | HTSN | TSN Config (p2)      │           │
   │   └──────────────────┬──────────────────────────────┬────────────────┘           │
@@ -120,7 +123,8 @@ The RPi services (all `systemd`, all enabled at boot):
 
 - **C core** (`src/`) — modular, dependency-injected managers connected through an
   event bus; all state persisted in **SQLite**; communicates only via **MQTT/FXMQTT**.
-- **Node-RED dashboard** (`htsn-nodered/`) — the full GUI: 231 nodes, 11 tabs.
+- **C terminal dashboard** (`htsn-cli`) — the GUI: numbered menus for all tabs.
+  The legacy Node-RED flow (`htsn-nodered/`, 231 nodes) is kept for reference.
 - **Wired TSN CNC** (`rpi-tsn/`) — the **OPC UA server** (wired data plane), poller,
   and **ptpd grandmaster**.
 - **Wired TSN endpoint** (`stm32-tsn/`) — Zephyr STM32: **PTP slave** + **OPC UA
@@ -159,13 +163,27 @@ Built as `htsn-core` (static lib) with two executables:
 
 | Binary | Purpose |
 |--------|---------|
-| `htsn-cli` | headless controller (`--headless`, `--db`, `--mqtt-host`) |
+| `htsn-cli` | terminal dashboard (default) or headless controller (`--headless`) |
 | `tsn-node-agent` | host firmware agent (Linux/RPi adapter) |
 
-### Node-RED dashboard
+### Terminal dashboard (htsn-cli)
 
-The [Node-RED](https://nodered.org/) flow (`htsn-nodered/flow-production.json`,
-231 nodes) is the **sole GUI**, running on the RPi as `htsn-nodered.service` (port 1880).
+The GUI is now a C terminal dashboard built into `htsn-cli`. Run it with no
+arguments (or `--menu`) and select tabs by number. It uses the same SQLite
+database and MQTT/OPC UA commands as the dashboard, and covers every tab:
+devices, deploy/apply, FrameFlows, TrafficClassifications, VLANConfigs,
+TxOffsetConfigs, PTP/gPTP SyncConfigs, topology, network config reports, the
+virtual TSN switch, endpoint actuators, monitoring, firmware/OTA, AI chat,
+settings, backend/MQTT and cameras.
+
+```bash
+./build/htsn-cli --db htsn.db --mqtt-host localhost
+./build/htsn-cli --headless --db htsn.db --mqtt-host localhost   # systemd mode
+bash run.sh --cli                                                # broker + terminal dashboard
+```
+
+The original [Node-RED](https://nodered.org/) flow (`htsn-nodered/flow-production.json`,
+231 nodes) is retained as the legacy GUI reference.
 
 | Tab | Content |
 |-----|---------|
@@ -181,7 +199,8 @@ The [Node-RED](https://nodered.org/) flow (`htsn-nodered/flow-production.json`,
 | **Backend** | MQTT listener status, service health, log viewer |
 | **TSN Config (p2)** | advanced QoS/VLAN/TAS/stream management |
 
-Deploy: `htsn-nodered/deploy.sh all` (see [htsn-nodered/PORT_PLAN.md](htsn-nodered/PORT_PLAN.md)).
+The terminal menu uses the same tables/actions. The legacy Node-RED deploy script is
+still available: `htsn-nodered/deploy.sh all` (see [htsn-nodered/PORT_PLAN.md](htsn-nodered/PORT_PLAN.md)).
 
 ### Wired TSN endpoint + RPi CNC
 
@@ -225,7 +244,8 @@ Everything runs on **one RPi 5** — the CNC. No PC needed.
 
 | Service | Unit |
 |---------|------|
-| Node-RED dashboard | `htsn-nodered.service` |
+| Terminal dashboard | `htsn-cli` (interactive) |
+| Legacy Node-RED dashboard | `htsn-nodered.service` |
 | C11 CNC core | `htsn-cnc.service` |
 | OPC UA poller | `htsn-poller.service` |
 | MQTT broker | `mosquitto.service` |
@@ -320,7 +340,7 @@ cpack -G TGZ                # package
 
 ```
 src/                  C11 control-plane core
-  app/                entry points, tests
+  app/                entry points, terminal menu, tests
   common/             logging, string utils, errors
   db/                 SQLite schema + CRUD
   device/             device model + manager
@@ -335,7 +355,7 @@ stm32-tsn/            Zephyr STM32 wired TSN endpoint
 rpi-tsn/              RPi wired TSN CNC (OPC UA, poller, ptpd.conf)
 shared/               shared ESP-IDF components (prov, ota, version)
 rpi-ai/               Edge AI services (vision, policy, LLM bridge)
-htsn-nodered/         Node-RED dashboard (flow-production.json, deploy.sh)
+htsn-nodered/         Legacy Node-RED flow (flow-production.json, deploy.sh)
 deploy/               enable_preempt_rt.sh
 docs/                 ARCHITECTURE, BUILD, EDGE
 tests/                C unit tests (113 assertions)
@@ -351,7 +371,7 @@ tests/                C unit tests (113 assertions)
 | GCC/Clang | C11 | Compiler |
 | SQLite3 | >= 3.30 | Database |
 | libmosquitto | >= 2.0 dev | MQTT client |
-| Node.js | >= 20 | Node-RED dashboard |
+| Node.js | >= 20 | Legacy Node-RED dashboard (optional) |
 | open62541 | 1.5 | OPC UA (rpi-tsn) |
 | Zephyr SDK | 1.0+ | STM32 firmware build |
 | Ollama | latest | Local LLM (optional) |
