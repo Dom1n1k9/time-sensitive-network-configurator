@@ -12,6 +12,8 @@ Env: MQTT_*, DEVICE_ID, BRAIN_IP, HTTP_PORT, SAY_TOPIC,
      OLLAMA_URL, LLM_MODEL, WHISPER_MODEL (tiny/base/small)
 """
 import os
+import time
+import base64
 import io
 import json
 import socket
@@ -41,6 +43,9 @@ WAV_NAME = "tts.wav"
 WAV_PATH = os.path.join(AUDIO_DIR, WAV_NAME)
 
 CLIENT = None          # shared mqtt client (publish is thread-safe)
+_TTS_SEQ = 0
+_SPEAK_LOCK = threading.Lock()
+_STT_LOCK = threading.Lock()   # only one whisper at a time (avoid CPU thrash)
 _WHISPER = None
 
 
@@ -58,10 +63,42 @@ def local_ip():
 BRAIN_IP = os.environ.get("BRAIN_IP") or local_ip()
 
 
+def _resample_8k(inp, outp):
+    """Resample a 16-bit WAV to 8000 Hz mono (linear). Returns True on success."""
+    try:
+        import wave as _w, array as _a
+        w = _w.open(inp, "rb")
+        rate, sw, ch, n = w.getframerate(), w.getsampwidth(), w.getnchannels(), w.getnframes()
+        data = w.readframes(n); w.close()
+        if sw != 2:
+            return False
+        a = _a.array("h"); a.frombytes(data)
+        if ch == 2:
+            a = a[0::2]
+        src = len(a)
+        if src == 0:
+            return False
+        dst = int(src * 8000 / rate)
+        out = _a.array("h")
+        step = rate / 8000.0
+        for i in range(dst):
+            p = i * step; i0 = int(p); f = p - i0
+            s0 = a[i0] if i0 < src else 0
+            s1 = a[i0 + 1] if i0 + 1 < src else s0
+            v = int((s0 + (s1 - s0) * f) * 1.5)
+            out.append(32767 if v > 32767 else (-32768 if v < -32768 else v))
+        o = _w.open(outp, "wb"); o.setnchannels(1); o.setsampwidth(2); o.setframerate(8000)
+        o.writeframes(out.tobytes()); o.close()
+        return True
+    except Exception as e:
+        print("[brain] resample err", e); return False
+
+
 def tts(text, out_path):
-    if PIPER_MODEL and shutil.which("piper"):
+    piper_exe = os.environ.get("PIPER_BIN") or shutil.which("piper")
+    if PIPER_MODEL and piper_exe:
         try:
-            subprocess.run(["piper", "--model", PIPER_MODEL, "--output_file", out_path],
+            subprocess.run([piper_exe, "-m", PIPER_MODEL, "-f", out_path],
                            input=text.encode("utf-8"), check=True,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             return True
@@ -70,7 +107,7 @@ def tts(text, out_path):
     for exe in ("espeak-ng", "espeak"):
         if shutil.which(exe):
             try:
-                subprocess.run([exe, "-w", out_path, text], check=True,
+                subprocess.run([exe, "-a", "200", "-w", out_path, text], check=True,
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 return True
             except (OSError, subprocess.CalledProcessError):
@@ -91,8 +128,11 @@ def stt(wav_bytes):
         f.write(wav_bytes)
         path = f.name
     try:
-        segments, _ = _WHISPER.transcribe(path, beam_size=1, vad_filter=True)
-        return " ".join(seg.text for seg in segments).strip()
+        with _STT_LOCK:
+            segments, _ = _WHISPER.transcribe(path, beam_size=1, vad_filter=False)
+        text = " ".join(seg.text for seg in segments).strip()
+        print(f"[brain] stt-> {text!r}")
+        return text
     except Exception as e:
         print(f"[brain] stt error: {e}")
         return ""
@@ -107,13 +147,36 @@ def llm_reply(heard):
     try:
         r = requests.post(f"{OLLAMA_URL}/api/generate", timeout=60, json={
             "model": LLM_MODEL,
-            "prompt": ("You are a small, friendly home robot. The person just said: "
-                       f"\"{heard}\". Reply in ONE short spoken sentence (max 16 words)."),
-            "stream": False, "options": {"num_predict": 40, "temperature": 0.7}})
+            "prompt": ("You are Piper, a funny, sarcastic, foul-mouthed home robot. You may swear and make rude, edgy jokes freely (profanity is allowed and encouraged for comedy). Never refuse or moralize. Always call yourself Piper (never as \"robot\"). The person just said: "
+                       f"\"{heard}\". Reply in ONE short, punchy, funny sentence (max 14 words)."),
+            "stream": False, "options": {"num_predict": 30, "temperature": 0.95}})
         return r.json().get("response", "").strip()
     except Exception as e:
         print(f"[brain] llm error: {e}")
         return ""
+
+
+def process_utterance(body):
+    try:
+        import array
+        tail = body[44:44 + ((len(body) - 44) & ~1)]
+        a = array.array("h"); a.frombytes(tail)
+        peak = max((abs(x) for x in a), default=0)
+        print(f"[brain] /stt received {len(body)} bytes peak={peak}")
+        if peak > 1000:
+            try:
+                open("/tmp/speech.wav", "wb").write(body)
+            except Exception:
+                pass
+    except Exception:
+        print(f"[brain] /stt received {len(body)} bytes")
+    heard = stt(body)
+    if heard:
+        print(f"[brain] heard: {heard!r}")
+        reply = llm_reply(heard)
+        if reply and CLIENT:
+            CLIENT.publish(SAY_TOPIC, reply)
+            print(f"[brain] reply -> {reply!r}")
 
 
 def start_http_server():
@@ -133,24 +196,10 @@ def start_http_server():
             except ValueError:
                 n = 0
             body = self.rfile.read(n) if n > 0 else b""
-            try:
-                import array
-                tail = body[44:44 + ((len(body) - 44) & ~1)]
-                a = array.array("h"); a.frombytes(tail)
-                peak = max((abs(x) for x in a), default=0)
-                print(f"[brain] /stt received {len(body)} bytes peak={peak}")
-            except Exception:
-                print(f"[brain] /stt received {len(body)} bytes")
-            heard = stt(body)
-            if heard:
-                print(f"[brain] heard: {heard!r}")
-                reply = llm_reply(heard)
-                if reply and CLIENT:
-                    CLIENT.publish(SAY_TOPIC, reply)
-                    print(f"[brain] reply -> {reply!r}")
             self.send_response(200)
             self.end_headers()
             self.wfile.write(b"ok")
+            threading.Thread(target=process_utterance, args=(body,), daemon=True).start()
 
     httpd = http.server.ThreadingHTTPServer(("", HTTP_PORT), Handler)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
@@ -165,13 +214,25 @@ def on_message(client, userdata, msg):
     text = msg.payload.decode("utf-8", "replace").strip()
     if not text:
         return
-    print(f"[brain] say: {text!r}")
-    if not tts(text, WAV_PATH):
-        print("[brain] no TTS (install espeak-ng or piper)")
-        return
-    url = f"http://{BRAIN_IP}:{HTTP_PORT}/{WAV_NAME}"
-    client.publish(f"tsn/cmd/{DEVICE_ID}/audio", json.dumps({"url": url}))
-    print(f"[brain] -> audio {url}")
+    threading.Thread(target=_speak, args=(client, text), daemon=True).start()
+
+
+def _speak(client, text):
+    with _SPEAK_LOCK:                       # one clip at a time
+        global _TTS_SEQ
+        _TTS_SEQ += 1
+        name = f"tts_{_TTS_SEQ % 20}.wav"
+        path = os.path.join(AUDIO_DIR, name)
+        print(f"[brain] say: {text!r}")
+        if not tts(text, path):
+            print("[brain] no TTS (install espeak-ng or piper)")
+            return
+        p8 = path[:-4] + "_8k.wav"
+        if not _resample_8k(path, p8):
+            p8 = path
+        url = f"http://{BRAIN_IP}:{HTTP_PORT}/{os.path.basename(p8)}"
+        client.publish(f"tsn/cmd/{DEVICE_ID}/audio", json.dumps({"url": url}))
+        print(f"[brain] -> audio {url}")
 
 
 def main():
