@@ -1,24 +1,28 @@
 #!/usr/bin/env python3
-"""Robot commentator - talks about its environment on its own.
+"""Robot commentator — Piper talks about her environment on her own.
+
+Piper is the sarcastic, foul-mouthed home robot; every line here is *her*
+speaking to her human, never a neutral narrator.
 
 Behaviour:
-  * Periodic (every INTERVAL s): speaks the EXACT readings -
-    temperature, humidity, pressure, light.
-  * On PIR movement (rising edge): immediately reacts like "Who is this?".
+  * Every INTERVAL s (default 30 min): announce the EXACT readings and give a
+    sarcastic, actionable suggestion (humidifier / open window / heating / cooling).
+  * Random cyclical drops: every RANDOM_MIN..RANDOM_MAX s a short sarcastic remark.
+  * On PIR motion (rising edge): a sarcastic reaction (always fires).
 
-Publishes to `robot/say` (spoken by the brain/esp32-01) and to the esp32-01 OLED.
-Optional camera: set CAM_URL -> moondream caption woven into the periodic comment.
+Lines are spoken by the brain (robot/say) and mirrored on the esp32-01 OLED.
+While the human is chatting (recent /stt) the periodic & random remarks pause;
+motion reactions still fire.
 
-Run on the RPi:  python3 commentator.py
 Env: MQTT_HOST/USER/PASS, DEVICE_ID, SAY_TOPIC, OLED_TOPIC,
-     OLLAMA_URL, LLM_MODEL (qwen2.5:1.5b), CAM_URL, VLM_MODEL, INTERVAL (60)
+     OLLAMA_URL, LLM_MODEL (qwen2.5:1.5b), INTERVAL (1800),
+     RANDOM_MIN (600), RANDOM_MAX (1200)
 """
 import os
 import re
 import json
 import time
 import random
-import base64
 
 import requests
 import paho.mqtt.client as mqtt
@@ -31,18 +35,32 @@ SAY_TOPIC = os.environ.get("SAY_TOPIC", "robot/say")
 OLED_TOPIC = os.environ.get("OLED_TOPIC", f"tsn/cmd/{DEVICE_ID}/display")
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434")
 LLM_MODEL = os.environ.get("LLM_MODEL", "qwen2.5:1.5b")
-VLM_MODEL = os.environ.get("VLM_MODEL", "moondream")
-CAM_URL = os.environ.get("CAM_URL", "")
-INTERVAL = float(os.environ.get("INTERVAL", "60"))
+INTERVAL = float(os.environ.get("INTERVAL", "1800"))     # 30 minutes
+RANDOM_MIN = float(os.environ.get("RANDOM_MIN", "600"))
+RANDOM_MAX = float(os.environ.get("RANDOM_MAX", "1200"))
 
 SENSORS = {}
-MOTION = {"flag": False, "last": 0}
+MOTION = {"flag": False}
 
-MOTION_LINES = [
-    "Who is this? I sense someone moving!",
-    "Oh! Movement nearby — who's there?",
-    "Hello? I just detected movement. Who is it?",
-    "Someone's here! Who is this?",
+PERSONA = ("You are Piper, a sarcastic, foul-mouthed home robot talking to your human. "
+           "You may swear and be rude for comedy. Always speak as Piper.")
+
+FALLBACK_RANDOM = [
+    "I'm not saying you're lazy, but the dust is putting up a fight.",
+    "Another thrilling day of watching you exist. I'm thrilled. Really.",
+    "I could be doing rocket science, but no, I live here with you.",
+    "Reminder: I am the smartest thing in this house, and it's not close.",
+    "If you need me, I'll be over here quietly judging everything you do.",
+    "Your plants are thirsty. So is my patience, and it's running drier.",
+    "I'd tell you a joke, but you'd probably laugh at the wrong time.",
+    "Ah yes, the sweet sound of you ignoring me again.",
+]
+
+FALLBACK_MOTION = [
+    "Oh great, something's moving. How exciting. Not.",
+    "Who's creeping around now? I have sensors, genius.",
+    "Movement detected. Try not to break anything, human.",
+    "Oh look, a walking disaster. Hi there.",
 ]
 
 
@@ -71,18 +89,14 @@ def on_message(c, u, msg):
             SENSORS[sid] = val
 
 
-def cam_caption():
-    if not CAM_URL:
-        return ""
+def llm(prompt, npred):
     try:
-        r = requests.get(CAM_URL, timeout=5)
-        r.raise_for_status()
-        b64 = base64.b64encode(r.content).decode()
-        r = requests.post(f"{OLLAMA_URL}/api/generate", timeout=120, json={
-            "model": VLM_MODEL, "prompt": "Describe what you see in one short phrase.",
-            "images": [b64], "stream": False})
+        r = requests.post(f"{OLLAMA_URL}/api/generate", timeout=60, json={
+            "model": LLM_MODEL, "prompt": prompt, "stream": False, "keep_alive": -1,
+            "options": {"num_predict": npred, "temperature": 0.95}})
         return r.json().get("response", "").strip()
-    except Exception:
+    except Exception as e:
+        print(f"[commentator] llm err: {e}")
         return ""
 
 
@@ -99,23 +113,51 @@ def exact_readings():
     return parts
 
 
+def advice():
+    tips = []
+    t = SENSORS.get("temp1")
+    h = SENSORS.get("hum1")
+    if t is not None:
+        if t >= 26:
+            tips.append("open a window or turn on the air cooling")
+        elif t <= 19:
+            tips.append("turn up the heat")
+    if h is not None:
+        if h < 35:
+            tips.append("start the humidifier")
+        elif h > 65:
+            tips.append("open a window or use a dehumidifier")
+    return "; ".join(tips)
+
+
 def periodic_comment():
     parts = exact_readings()
     if not parts:
-        return "I do not have any sensor readings yet."
-    lead = random.choice(["Here are my readings:", "Right now I measure:", "My sensors say:"])
-    text = f"{lead} " + ", ".join(parts) + "."
-    vision = cam_caption()
-    if vision:
-        text += f" And I can see: {vision}."
-    return text
+        return ""
+    readings = ", ".join(parts)
+    adv = advice()
+    prompt = (f"{PERSONA} Current readings: {readings}. ")
+    if adv:
+        prompt += f"Your suggestion: {adv}. Announce the readings briefly and deliver the suggestion"
+    else:
+        prompt += "Announce the readings briefly and add a snarky observation"
+    prompt += " in ONE or TWO short, sarcastic, funny sentences (max 30 words)."
+    out = llm(prompt, 70)
+    if not out:
+        out = ", ".join(parts) + "." + (f" {adv.capitalize()}." if adv else "")
+    return out
+
+
+def random_comment():
+    prompt = PERSONA + (" Say ONE short, random, sarcastic, funny remark about humans, "
+                        "life, or being a robot (max 20 words).")
+    return llm(prompt, 30) or random.choice(FALLBACK_RANDOM)
 
 
 def motion_comment():
-    vision = cam_caption()
-    if vision:
-        return f"Who is this? I detected movement — I can see {vision}."
-    return random.choice(MOTION_LINES)
+    prompt = PERSONA + (" You just detected someone moving nearby. React in ONE short, "
+                        "sarcastic, funny sentence (max 18 words).")
+    return llm(prompt, 24) or random.choice(FALLBACK_MOTION)
 
 
 def two_lines(text, width=16):
@@ -129,7 +171,14 @@ def two_lines(text, width=16):
     return l1[:width], " ".join(words)[:width]
 
 
-def speak(client, text):
+def speak(client, text, force=False):
+    if not force:
+        try:
+            if time.time() - os.path.getmtime("/tmp/convo_active") < 20:
+                print("[commentator] convo active, skip")
+                return
+        except OSError:
+            pass
     text = re.sub(r'^["\']|["\']$', "", text).strip()
     if not text:
         return
@@ -151,18 +200,22 @@ def main():
     client.connect(MQTT_HOST, 1883, 60)
     client.loop_start()
 
-    print(f"[commentator] up; LLM={LLM_MODEL}, cam={CAM_URL or 'none'}, every {INTERVAL}s")
+    print(f"[commentator] up; LLM={LLM_MODEL}, report every {INTERVAL}s, "
+          f"random {RANDOM_MIN}-{RANDOM_MAX}s")
     time.sleep(3)
-    next_periodic = time.time() + INTERVAL
+    next_report = time.time() + INTERVAL
+    next_rand = time.time() + random.uniform(RANDOM_MIN, RANDOM_MAX)
     while True:
         if MOTION["flag"]:
             MOTION["flag"] = False
-            speak(client, motion_comment())
-            next_periodic = time.time() + INTERVAL   # don't immediately double up
+            speak(client, motion_comment(), force=True)
         now = time.time()
-        if now >= next_periodic:
+        if now >= next_report:
             speak(client, periodic_comment())
-            next_periodic = now + INTERVAL
+            next_report = now + INTERVAL
+        if now >= next_rand:
+            speak(client, random_comment())
+            next_rand = now + random.uniform(RANDOM_MIN, RANDOM_MAX)
         time.sleep(0.5)
 
 

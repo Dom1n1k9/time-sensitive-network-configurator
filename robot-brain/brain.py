@@ -46,6 +46,9 @@ CLIENT = None          # shared mqtt client (publish is thread-safe)
 _TTS_SEQ = 0
 _SPEAK_LOCK = threading.Lock()
 _STT_LOCK = threading.Lock()   # only one whisper at a time (avoid CPU thrash)
+_CONVO = threading.Lock()
+_CONVO_STATE = {"busy": False, "last": 0.0}
+_COOLDOWN = 6.0                 # ignore new speech this long after a reply
 _WHISPER = None
 
 
@@ -78,23 +81,47 @@ def _resample_8k(inp, outp):
         src = len(a)
         if src == 0:
             return False
-        dst = int(src * 8000 / rate)
+        dst = int(src * 6000 / rate)
         out = _a.array("h")
-        step = rate / 8000.0
+        step = rate / 6000.0
         for i in range(dst):
             p = i * step; i0 = int(p); f = p - i0
             s0 = a[i0] if i0 < src else 0
             s1 = a[i0 + 1] if i0 + 1 < src else s0
             v = int((s0 + (s1 - s0) * f) * 1.5)
             out.append(32767 if v > 32767 else (-32768 if v < -32768 else v))
-        o = _w.open(outp, "wb"); o.setnchannels(1); o.setsampwidth(2); o.setframerate(8000)
+        o = _w.open(outp, "wb"); o.setnchannels(1); o.setsampwidth(2); o.setframerate(6000)
         o.writeframes(out.tobytes()); o.close()
         return True
     except Exception as e:
         print("[brain] resample err", e); return False
 
 
+_PIPER_VOICE = None
+
+
+def _preload_piper():
+    global _PIPER_VOICE
+    if not PIPER_MODEL:
+        return
+    try:
+        from piper import PiperVoice
+        cfgp = PIPER_MODEL + ".json"
+        _PIPER_VOICE = PiperVoice.load(PIPER_MODEL, config_path=cfgp if os.path.exists(cfgp) else None)
+        print("[brain] Piper voice preloaded (fast path)")
+    except Exception as e:
+        print(f"[brain] piper preload failed: {e}")
+
+
 def tts(text, out_path):
+    if _PIPER_VOICE is not None:
+        try:
+            import wave
+            with wave.open(out_path, "wb") as wf:
+                _PIPER_VOICE.synthesize_wav(text, wf)
+            return True
+        except Exception as e:
+            print(f"[brain] piper synth err: {e}")
     piper_exe = os.environ.get("PIPER_BIN") or shutil.which("piper")
     if PIPER_MODEL and piper_exe:
         try:
@@ -149,7 +176,7 @@ def llm_reply(heard):
             "model": LLM_MODEL,
             "prompt": ("You are Piper, a funny, sarcastic, foul-mouthed home robot. You may swear and make rude, edgy jokes freely (profanity is allowed and encouraged for comedy). Never refuse or moralize. Always call yourself Piper (never as \"robot\"). The person just said: "
                        f"\"{heard}\". Reply in ONE short, punchy, funny sentence (max 14 words)."),
-            "stream": False, "options": {"num_predict": 30, "temperature": 0.95}})
+            "stream": False, "keep_alive": -1, "options": {"num_predict": 24, "temperature": 0.95}})
         return r.json().get("response", "").strip()
     except Exception as e:
         print(f"[brain] llm error: {e}")
@@ -179,6 +206,15 @@ def process_utterance(body):
             print(f"[brain] reply -> {reply!r}")
 
 
+def _run_utterance(body):
+    try:
+        process_utterance(body)
+    finally:
+        with _CONVO:
+            _CONVO_STATE["busy"] = False
+            _CONVO_STATE["last"] = time.time()
+
+
 def start_http_server():
     class Handler(http.server.SimpleHTTPRequestHandler):
         def __init__(self, *a, **kw):
@@ -199,7 +235,16 @@ def start_http_server():
             self.send_response(200)
             self.end_headers()
             self.wfile.write(b"ok")
-            threading.Thread(target=process_utterance, args=(body,), daemon=True).start()
+            with _CONVO:
+                if _CONVO_STATE["busy"] or (time.time() - _CONVO_STATE["last"]) < _COOLDOWN:
+                    print("[brain] /stt dropped (busy/cooldown)")
+                    return
+                _CONVO_STATE["busy"] = True
+            try:
+                open("/tmp/convo_active", "w").write(str(time.time()))
+            except Exception:
+                pass
+            threading.Thread(target=_run_utterance, args=(body,), daemon=True).start()
 
     httpd = http.server.ThreadingHTTPServer(("", HTTP_PORT), Handler)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
@@ -227,15 +272,13 @@ def _speak(client, text):
         if not tts(text, path):
             print("[brain] no TTS (install espeak-ng or piper)")
             return
-        p8 = path[:-4] + "_8k.wav"
-        if not _resample_8k(path, p8):
-            p8 = path
-        url = f"http://{BRAIN_IP}:{HTTP_PORT}/{os.path.basename(p8)}"
+        url = f"http://{BRAIN_IP}:{HTTP_PORT}/{name}"
         client.publish(f"tsn/cmd/{DEVICE_ID}/audio", json.dumps({"url": url}))
         print(f"[brain] -> audio {url}")
 
 
 def main():
+    _preload_piper()
     global CLIENT
     print(f"[brain] HTTP {BRAIN_IP}:{HTTP_PORT} serving {AUDIO_DIR}")
     start_http_server()
