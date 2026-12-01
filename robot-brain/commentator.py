@@ -113,38 +113,58 @@ def exact_readings():
     return parts
 
 
-def advice():
-    tips = []
+def advice_items():
+    items = []
     t = SENSORS.get("temp1")
-    h = SENSORS.get("hum1")
     if t is not None:
         if t >= 26:
-            tips.append("open a window or turn on the air cooling")
+            a = "open a window or turn on the air cooling"
         elif t <= 19:
-            tips.append("turn up the heat")
+            a = "turn up the heat"
+        else:
+            a = "it's comfortable, leave the heating alone"
+        items.append((f"temperature {t} degrees", a))
+    h = SENSORS.get("hum1")
     if h is not None:
         if h < 35:
-            tips.append("start the humidifier")
+            a = "start the humidifier"
         elif h > 65:
-            tips.append("open a window or use a dehumidifier")
-    return "; ".join(tips)
+            a = "open a window or use a dehumidifier"
+        else:
+            a = "humidity is fine, do nothing"
+        items.append((f"humidity {h} percent", a))
+    p = SENSORS.get("press1")
+    if p is not None:
+        if p < 1000:
+            a = "pressure is low, a storm may be near, shut the windows"
+        elif p > 1030:
+            a = "high pressure, calm weather, relax"
+        else:
+            a = "pressure is normal, no action"
+        items.append((f"pressure {p} hectopascals", a))
+    l = SENSORS.get("light1")
+    if l is not None:
+        if l < 50:
+            a = "it's dark, turn on a light"
+        elif l > 800:
+            a = "it's bright, maybe close the curtains"
+        else:
+            a = "lighting is fine, nothing to do"
+        items.append((f"light {l} lux", a))
+    return items
 
 
 def periodic_comment():
-    parts = exact_readings()
-    if not parts:
+    items = advice_items()
+    if not items:
         return ""
-    readings = ", ".join(parts)
-    adv = advice()
-    prompt = (f"{PERSONA} Current readings: {readings}. ")
-    if adv:
-        prompt += f"Your suggestion: {adv}. Announce the readings briefly and deliver the suggestion"
-    else:
-        prompt += "Announce the readings briefly and add a snarky observation"
-    prompt += " in ONE or TWO short, sarcastic, funny sentences (max 30 words)."
-    out = llm(prompt, 70)
+    facts = "; ".join(f"{r} -> {a}" for r, a in items)
+    prompt = (f"{PERSONA} Current readings, each with your suggested action: {facts}. "
+              "For EACH value say the number and its action in a short clause; be brief and "
+              "sarcastic, under 45 words total.")
+    out = llm(prompt, 170)
     if not out:
-        out = ", ".join(parts) + "." + (f" {adv.capitalize()}." if adv else "")
+        out = "; ".join(f"{r}: {a}" for r, a in items) + "."
     return out
 
 
