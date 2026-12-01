@@ -3,7 +3,7 @@
  *
  * Wiring:
  *   VDD  -> 3.3V      GND -> GND      L/R -> GND (left channel)
- *   SCK  -> GPIO14    WS  -> GPIO15    SD  -> GPIO13
+ *   SCK  -> GPIO12    WS  -> GPIO15    SD  -> GPIO13
  *
  * `htsn_mic_listen(ms)` records ~ms of audio, wraps it in a 16-bit PCM WAV and
  * POSTs it to the brain's STT endpoint (STT_URL). The brain transcribes it,

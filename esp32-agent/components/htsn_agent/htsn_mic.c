@@ -1,8 +1,17 @@
-/* INMP441 I2S mic capture (esp32-01) — see htsn_mic.h. */
+/* INMP441 I2S mic capture (esp32-01) — legacy I2S driver path.
+ *
+ * The new i2s_std RX driver on the original ESP32 can return all-zero for the
+ * INMP441; the legacy driver is the well-trodden path. Same pins:
+ *   SCK/BCLK -> GPIO14   WS/LRCLK -> GPIO15   SD/DOUT -> GPIO13
+ *   VDD -> 3.3V   GND -> GND   L/R -> GND (left)
+ *
+ * htsn_mic_listen(ms): record ~ms, wrap in a 16-bit PCM WAV, POST to STT_URL.
+ */
 #include "htsn_mic.h"
+#include "htsn_audio.h"
 
 #include "esp_log.h"
-#include "driver/i2s_std.h"
+#include "driver/i2s.h"
 #include "esp_http_client.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -13,16 +22,17 @@
 
 static const char *TAG = "mic";
 
-#define MIC_BCLK_GPIO  GPIO_NUM_14
-#define MIC_WS_GPIO    GPIO_NUM_15
-#define MIC_SD_GPIO    GPIO_NUM_13
+#define MIC_BCLK_GPIO  12
+#define MIC_WS_GPIO    15
+#define MIC_SD_GPIO    13
+#define MIC_PORT       I2S_NUM_1
 #define MIC_RATE       16000
-#define MIC_MAX_MS     8000
+#define MIC_MAX_MS     1500
+#define MIC_SPEECH_PEAK 1500   /* raw int16 peak; speech >> ambient */
 #ifndef STT_URL
 #define STT_URL        "http://192.168.0.183:8080/stt"
 #endif
 
-static i2s_chan_handle_t s_rx = NULL;
 static bool s_ready = false;
 static QueueHandle_t s_q = NULL;
 
@@ -41,17 +51,25 @@ static void wav_header(uint8_t *h, uint32_t data_len, uint32_t rate)
 
 static void http_post(const char *url, const uint8_t *data, int len)
 {
-    esp_http_client_config_t cfg = { .url = url, .timeout_ms = 15000 };
+    esp_http_client_config_t cfg = { .url = url, .timeout_ms = 20000 };
     esp_http_client_handle_t c = esp_http_client_init(&cfg);
     if (!c) return;
     esp_http_client_set_method(c, HTTP_METHOD_POST);
     esp_http_client_set_header(c, "Content-Type", "audio/wav");
     if (esp_http_client_open(c, len) == ESP_OK) {
-        esp_http_client_write(c, (const char *)data, len);
+        int sent = 0;
+        while (sent < len) {
+            int w = esp_http_client_write(c, (const char *)data + sent, len - sent);
+            if (w <= 0) break;
+            sent += w;
+        }
         esp_http_client_fetch_headers(c);
         char rbuf[64];
-        esp_http_client_read(c, rbuf, sizeof(rbuf) - 1);
+        int r = esp_http_client_read(c, rbuf, sizeof(rbuf) - 1);
+        ESP_LOGI(TAG, "POST sent %d/%d resp %d", sent, len, r);
         esp_http_client_close(c);
+    } else {
+        ESP_LOGW(TAG, "http open failed %s", url);
     }
     esp_http_client_cleanup(c);
 }
@@ -62,54 +80,77 @@ static void mic_task(void *arg)
     int ms;
     for (;;) {
         if (xQueueReceive(s_q, &ms, portMAX_DELAY) != pdTRUE) continue;
+        ESP_LOGI(TAG, "capture start %d ms", ms);
         int total = MIC_RATE * ms / 1000;
         if (total <= 0) continue;
-        uint8_t *wav = malloc(44 + (size_t)total * 2);
-        if (!wav) continue;
+        static uint8_t wav[44 + MIC_RATE * MIC_MAX_MS / 1000 * 2];  /* static: no heap churn */
         wav_header(wav, (uint32_t)total * 2, MIC_RATE);
         int16_t *out = (int16_t *)(wav + 44);
         int got = 0;
         int32_t buf[512];
+        static int logged_raw = 0;
         while (got < total) {
             size_t rd = 0;
-            if (i2s_channel_read(s_rx, buf, sizeof(buf), &rd, pdMS_TO_TICKS(1000)) != ESP_OK) break;
-            int frames = (int)(rd / (2 * sizeof(int32_t)));
-            if (frames > total - got) frames = total - got;
-            for (int i = 0; i < frames; i++) {
-                int32_t l = buf[2 * i], r = buf[2 * i + 1];
-                int32_t sv = (labs(l) > labs(r)) ? l : r;   /* pick active channel */
-                out[got + i] = (int16_t)(sv >> 16);          /* 24-bit MSB -> 16-bit */
+            esp_err_t e = i2s_read(MIC_PORT, buf, sizeof(buf), &rd, pdMS_TO_TICKS(1000));
+            static int dbg = 0;
+            if (!dbg) { dbg = 1; ESP_LOGI(TAG, "read rc=%d rd=%u", (int)e, (unsigned)rd); }
+            if (e != ESP_OK) { ESP_LOGW(TAG, "i2s_read err %d", (int)e); break; }
+            int n = (int)(rd / sizeof(int32_t));
+            if (!logged_raw && n >= 6) {
+                logged_raw = 1;
+                ESP_LOGI(TAG, "raw32: %08x %08x %08x %08x %08x %08x",
+                         (unsigned)buf[0], (unsigned)buf[1], (unsigned)buf[2],
+                         (unsigned)buf[3], (unsigned)buf[4], (unsigned)buf[5]);
             }
-            got += frames;
-            if (frames == 0) break;
+            if (n > total - got) n = total - got;
+            for (int i = 0; i < n; i++) {
+                out[got + i] = (int16_t)(buf[i] >> 16);   /* 24-bit MSB -> 16-bit */
+            }
+            got += n;
+            if (n == 0) break;
         }
-        ESP_LOGI(TAG, "captured %d ms -> POST %s", ms, STT_URL);
-        http_post(STT_URL, wav, 44 + got * 2);
-        free(wav);
+        int pk = 0;
+        for (int i = 0; i < got; i++) { int v = out[i]; if (v < 0) v = -v; if (v > pk) pk = v; }
+        if (got > 0 && pk >= MIC_SPEECH_PEAK && !htsn_audio_busy()) {
+            ESP_LOGI(TAG, "SPEECH peak=%d -> POST", pk);
+            http_post(STT_URL, wav, 44 + got * 2);
+        }
     }
 }
 
 void htsn_mic_init(void)
 {
     if (s_ready) return;
-    i2s_chan_config_t chan = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_1, I2S_ROLE_MASTER);
-    if (i2s_new_channel(&chan, NULL, &s_rx) != ESP_OK) { ESP_LOGW(TAG, "rx new_channel failed"); return; }
-    i2s_std_config_t std = {
-        .clk_cfg  = I2S_STD_CLK_DEFAULT_CONFIG(MIC_RATE),
-        .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_STEREO),
-        .gpio_cfg = {
-            .mclk = I2S_GPIO_UNUSED, .bclk = MIC_BCLK_GPIO, .ws = MIC_WS_GPIO,
-            .dout = I2S_GPIO_UNUSED, .din = MIC_SD_GPIO, .invert_flags = { 0 },
-        },
+    i2s_config_t cfg = {
+        .mode = I2S_MODE_MASTER | I2S_MODE_RX,
+        .sample_rate = MIC_RATE,
+        .bits_per_sample = I2S_BITS_PER_SAMPLE_32BIT,
+        .channel_format = I2S_CHANNEL_FMT_ONLY_LEFT,
+        .communication_format = I2S_COMM_FORMAT_STAND_I2S,
+        .intr_alloc_flags = ESP_INTR_FLAG_LEVEL1,
+        .dma_buf_count = 4,
+        .dma_buf_len = 256,
+        .use_apll = false,
+        .tx_desc_auto_clear = false,
+        .fixed_mclk = 0,
     };
-    if (i2s_channel_init_std_mode(s_rx, &std) != ESP_OK) {
-        ESP_LOGW(TAG, "rx init std failed"); i2s_del_channel(s_rx); s_rx = NULL; return;
+    if (i2s_driver_install(MIC_PORT, &cfg, 0, NULL) != ESP_OK) {
+        ESP_LOGW(TAG, "i2s_driver_install failed"); return;
     }
-    i2s_channel_enable(s_rx);
+    i2s_pin_config_t pins = {
+        .mck_io_num = I2S_PIN_NO_CHANGE,
+        .bck_io_num = MIC_BCLK_GPIO,
+        .ws_io_num = MIC_WS_GPIO,
+        .data_out_num = I2S_PIN_NO_CHANGE,
+        .data_in_num = MIC_SD_GPIO,
+    };
+    if (i2s_set_pin(MIC_PORT, &pins) != ESP_OK) {
+        ESP_LOGW(TAG, "i2s_set_pin failed"); return;
+    }
     s_q = xQueueCreate(2, sizeof(int));
-    xTaskCreate(mic_task, "htsn_mic", 6144, NULL, 3, NULL);
+    xTaskCreate(mic_task, "htsn_mic", 6144, NULL, 6, NULL);
     s_ready = true;
-    ESP_LOGI(TAG, "INMP441 ready (BCLK=14 WS=15 SD=13, %d Hz)", MIC_RATE);
+    ESP_LOGI(TAG, "INMP441 (legacy I2S) ready (SCK=12 WS=15 SD=13, %d Hz)", MIC_RATE);
 }
 
 void htsn_mic_listen(int ms)

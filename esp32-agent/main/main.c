@@ -176,6 +176,8 @@ static void on_command(const char *topic, const char *payload, void *ud) {
 
     if (strstr(topic, "/apply")) { apply_snapshot(payload); return; }
 
+    if (strncmp(topic, "tsn/audio/", 10) == 0) { htsn_audio_stream_b64(payload); return; }
+
     char *slash = strrchr(topic, '/');
     const char *cmd = slash ? slash + 1 : topic;
 
